@@ -1,0 +1,173 @@
+#!/bin/sh
+set -eu
+
+# kanti-notify: say when a command is done, or say anything else.
+#   kanti-notify "Your coffee is ready."
+#   kanti-notify -- make test
+#   some-command | kanti-notify --stdin
+#   kanti-notify --stop
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -z "${KANTI_BIN:-}" ]; then
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) KANTI_BIN="$SCRIPT_DIR/bin/darwin-arm64/kanti-tts" ;;
+    Darwin-*) KANTI_BIN="$SCRIPT_DIR/bin/darwin-x86_64/kanti-tts" ;;
+    Linux-aarch64|Linux-arm64) KANTI_BIN="$SCRIPT_DIR/bin/linux-aarch64/kanti-tts" ;;
+    Linux-x86_64) KANTI_BIN="$SCRIPT_DIR/bin/linux-x86_64/kanti-tts" ;;
+    *) KANTI_BIN="$SCRIPT_DIR/bin/windows-x86_64/kanti-tts.exe" ;;
+  esac
+  [ -x "$KANTI_BIN" ] || KANTI_BIN="$SCRIPT_DIR/../core/native/build/kanti-tts"
+  [ -x "$KANTI_BIN" ] || KANTI_BIN="kanti-tts" # npm install -g kanti-tts
+fi
+
+TMP_BASE="${KANTI_TMPDIR:-${TMPDIR:-/tmp}}"
+LOCK_DIR="$TMP_BASE/kanti-notify-$(id -u).lock"
+
+format_duration() {
+  secs="$1"
+  if [ "$secs" -lt 1 ]; then secs=1; fi
+  if [ "$secs" -lt 60 ]; then
+    if [ "$secs" -eq 1 ]; then printf "1 second"; else printf "%s seconds" "$secs"; fi
+  else
+    mins=$((secs / 60))
+    rem=$((secs % 60))
+    if [ "$mins" -eq 1 ]; then mword="1 minute"; else mword="$mins minutes"; fi
+    if [ "$rem" -eq 0 ]; then
+      printf "%s" "$mword"
+    elif [ "$rem" -eq 1 ]; then
+      printf "%s 1 second" "$mword"
+    else
+      printf "%s %s seconds" "$mword" "$rem"
+    fi
+  fi
+}
+
+play_wav() {
+  for player in afplay paplay pw-play "aplay -q" "ffplay -nodisp -autoexit -loglevel quiet"; do
+    command -v "${player%% *}" >/dev/null 2>&1 || continue
+    $player "$1" &
+    echo $! > "$LOCK_DIR/pid"
+    wait $! && return 0
+    [ -f "$LOCK_DIR/pid" ] || return 0 # stopped by kanti-notify --stop
+  done
+  echo "kanti-notify: no sound player worked (afplay, paplay, pw-play, aplay, ffplay)." >&2
+  return 1
+}
+
+stop_speaking() {
+  pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  [ -n "$pid" ] || return 1
+  rm -f "$LOCK_DIR/pid"
+  kill "$pid" 2>/dev/null
+}
+
+acquire_lock() { # one voice at a time; a lock without a living owner is taken over
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    owner="$(cat "$LOCK_DIR/owner" 2>/dev/null || true)"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then release_lock; continue; fi
+    sleep 0.1
+  done
+  echo $$ > "$LOCK_DIR/owner"
+}
+
+release_lock() {
+  rm -f "$LOCK_DIR/pid" "$LOCK_DIR/owner"
+  rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+
+speak_text() {
+  msg="$1"
+  out_wav="${2:-}"
+  dry_run="${3:-0}"
+  trimmed="$(printf "%s" "$msg" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [ -z "$trimmed" ]; then
+    echo "kanti-notify: there is no text to speak." >&2
+    exit 3
+  fi
+  if [ "$dry_run" = "1" ]; then
+    printf "%s\n" "$trimmed"
+    return 0
+  fi
+  case "$trimmed" in -*) trimmed=" $trimmed" ;; esac # "-5 degrees" is not an option
+  if [ -n "$out_wav" ]; then
+    "$KANTI_BIN" "$trimmed" "$out_wav"
+    return 0
+  fi
+  acquire_lock
+  wav="$TMP_BASE/kanti-notify-$$.wav"
+  trap 'rm -f "$wav"; release_lock' EXIT INT TERM
+  "$KANTI_BIN" "$trimmed" "$wav"
+  play_wav "$wav"
+  rm -f "$wav"
+  release_lock
+  trap - EXIT INT TERM
+}
+
+CMD_NAME=""
+EXIT_CODE=""
+DURATION=""
+OUT_WAV=""
+DRY_RUN="0"
+FROM_STDIN="0"
+
+if [ "${1:-}" = "--lines" ] && [ -n "${2:-}" ]; then
+  exec "$KANTI_BIN" --lines "$2"
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cmd) CMD_NAME="$2"; shift 2 ;;
+    --status) EXIT_CODE="$2"; shift 2 ;;
+    --duration) DURATION="$2"; shift 2 ;;
+    -o|--wav) OUT_WAV="$2"; shift 2 ;;
+    --stop) stop_speaking; exit $? ;;
+    --dry-run) DRY_RUN="1"; shift ;;
+    --stdin) FROM_STDIN="1"; shift ;;
+    --)
+      shift
+      start_ts="$(date +%s)"
+      set +e
+      "$@"
+      rc=$?
+      set -e
+      end_ts="$(date +%s)"
+      dur=$((end_ts - start_ts))
+      dur_str="$(format_duration "$dur")"
+      label="$(printf "%s" "$1" | sed 's#.*/##;s/[_-]/ /g')"
+      if [ "$rc" -eq 0 ]; then
+        speak_text "$label finished in $dur_str." "$OUT_WAV" "$DRY_RUN"
+      else
+        speak_text "$label failed with exit code $rc after $dur_str." "$OUT_WAV" "$DRY_RUN"
+      fi
+      exit "$rc"
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ -n "$EXIT_CODE" ]; then
+  label="${CMD_NAME:-Command}"
+  label="$(printf "%s" "$label" | sed 's/[_:\/-]/ /g;s/  */ /g')"
+  dur_str="$(format_duration "${DURATION:-1}")"
+  if [ "$EXIT_CODE" -eq 0 ]; then
+    speak_text "$label finished in $dur_str." "$OUT_WAV" "$DRY_RUN"
+  else
+    speak_text "$label failed with exit code $EXIT_CODE after $dur_str." "$OUT_WAV" "$DRY_RUN"
+  fi
+  exit 0
+fi
+
+if [ "$FROM_STDIN" = "1" ]; then
+  STDIN_TEXT="$(cat)"
+  speak_text "$STDIN_TEXT" "$OUT_WAV" "$DRY_RUN"
+  exit 0
+fi
+
+if [ $# -eq 0 ]; then
+  echo "usage: kanti-notify \"Message\" | kanti-notify --stdin | kanti-notify -- <command...>" >&2
+  exit 2
+fi
+
+speak_text "$*" "$OUT_WAV" "$DRY_RUN"

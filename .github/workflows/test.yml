@@ -1,0 +1,35 @@
+name: Test in the real tmux
+on:
+  push: { paths-ignore: ["*.md", "*.png"] }
+  workflow_dispatch:
+jobs:
+  test:
+    strategy: { matrix: { os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15] }, fail-fast: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ $RUNNER_OS = Linux ]; then sudo apt-get update -qq; sudo apt-get install -y -qq tmux >/dev/null; else brew install -q tmux; fi
+      - run: sh test/test.sh
+      - name: Installed by the real TPM
+        run: |
+          export HOME=$RUNNER_TEMP/h; mkdir -p $HOME/.tmux/plugins; cd $HOME
+          git clone -q --depth 1 https://github.com/tmux-plugins/tpm .tmux/plugins/tpm
+          printf "set -g @plugin 'tmux-plugins/tpm'\nset -g @plugin 'kantiai/tmux-kanti'\nrun '~/.tmux/plugins/tpm/tpm'\n" > .tmux.conf
+          tmux new-session -d; .tmux/plugins/tpm/bin/install_plugins; tmux source .tmux.conf; sleep 2
+          tmux list-keys -T prefix | grep tmux-kanti
+          sh .tmux/plugins/tmux-kanti/test/test.sh
+  picture:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq tmux xterm xvfb imagemagick fonts-jetbrains-mono >/dev/null
+          printf '#!/bin/sh\nexec sleep 1\n' | sudo tee /usr/local/bin/paplay >/dev/null; sudo chmod +x /usr/local/bin/paplay
+          export DISPLAY=:9; Xvfb :9 -screen 0 1200x560x24 & sleep 2
+          xterm -fa "JetBrains Mono" -fs 17 -bg '#11131a' -fg '#e6e6e6' -geometry 200x60+0+0 -e "tmux -f /dev/null new-session -n api 'PS1=\"$ \" sh'" & sleep 3
+          tmux run-shell "$PWD/kanti.tmux"; tmux set -g status-style bg='#2b2f3a',fg='#ffffff'; tmux rename-window api
+          tmux send-keys 'for i in 1 2 3 4; do echo "compiling module $i of 60"; sleep 1; done; sleep 9' Enter; sleep 6
+          tmux run-shell -b "$PWD/scripts/announce.sh '#{pane_id}'"; sleep 0.6; import -window root preview.png
+      - uses: actions/upload-artifact@v4
+        with: { name: picture, path: preview.png }
