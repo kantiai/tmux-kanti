@@ -6,6 +6,7 @@ jobs:
   test:
     strategy: { matrix: { os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15] }, fail-fast: false }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -13,12 +14,13 @@ jobs:
       - run: sh test/test.sh
       - name: Installed by the real TPM
         run: |
-          export HOME=$RUNNER_TEMP/h; mkdir -p $HOME/.tmux/plugins; cd $HOME
+          set -x; export HOME=$RUNNER_TEMP/h; mkdir -p $HOME/.tmux/plugins; cd $HOME
           git clone -q --depth 1 https://github.com/tmux-plugins/tpm .tmux/plugins/tpm
           printf "set -g @plugin 'tmux-plugins/tpm'\nset -g @plugin 'kantiai/tmux-kanti'\nrun '~/.tmux/plugins/tpm/tpm'\n" > .tmux.conf
           tmux new-session -d; .tmux/plugins/tpm/bin/install_plugins; tmux source .tmux.conf; sleep 2
           tmux list-keys -T prefix | grep tmux-kanti
           sh .tmux/plugins/tmux-kanti/test/test.sh
+          tmux kill-server
   picture:
     runs-on: ubuntu-24.04
     steps:
