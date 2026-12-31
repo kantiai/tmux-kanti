@@ -14,7 +14,7 @@ jobs:
       - run: sh test/test.sh
       - name: Installed by the real TPM
         run: |
-          set -x; export HOME=$RUNNER_TEMP/h; mkdir -p $HOME/.tmux/plugins; cd $HOME
+          set -x; export GIT_CONFIG_NOSYSTEM=1 HOME=$RUNNER_TEMP/h; mkdir -p $HOME/.tmux/plugins; cd $HOME
           git clone -q --depth 1 https://github.com/tmux-plugins/tpm .tmux/plugins/tpm
           printf "set -g @plugin 'tmux-plugins/tpm'\nset -g @plugin 'kantiai/tmux-kanti'\nrun '~/.tmux/plugins/tpm/tpm'\n" > .tmux.conf
           tmux new-session -d; .tmux/plugins/tpm/bin/install_plugins; tmux source .tmux.conf; sleep 2
